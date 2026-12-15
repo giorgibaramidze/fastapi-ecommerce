@@ -87,6 +87,32 @@ services:
       minio:
         condition: service_healthy
 
+  celery_worker:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    command: celery -A app.core.celery_app.celery_app worker --loglevel=info --concurrency=2 -Q default,emails,media
+    volumes:
+      - .:/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+
+  celery_beat:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    command: celery -A app.core.celery_app.celery_app beat --loglevel=info -s /tmp/celerybeat-schedule
+    volumes:
+      - .:/app
+    depends_on:
+      redis:
+        condition: service_healthy
+
 volumes:
   postgres_data:
   redis_data:
