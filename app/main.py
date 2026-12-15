@@ -10,6 +10,7 @@ from sqlalchemy import text
 import app.db.models
 from app.api.v1.router import api_v1_router
 from app.core.config import settings
+from app.core.exceptions import register_exception_handlers
 from app.core.logging import setup_logging
 from app.core.redis import redis_manager
 from app.db.session import AsyncSessionLocal, engine
@@ -72,6 +73,7 @@ def create_app() -> FastAPI:
             content={"status": "ok" if all_ok else "degraded", **checks},
         )
 
+    register_exception_handlers(app)
     app.include_router(api_v1_router)
 
     return app
