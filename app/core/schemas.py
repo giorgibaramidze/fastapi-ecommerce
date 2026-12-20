@@ -1,10 +1,8 @@
 import math
-from typing import Annotated, Generic, TypeVar
+from typing import Annotated
 
 from fastapi import Depends, Query
 from pydantic import BaseModel
-
-T = TypeVar("T")
 
 
 class MessageResponse(BaseModel):
@@ -49,7 +47,7 @@ class PaginationParams:
 PaginationDep = Annotated[PaginationParams, Depends()]
 
 
-class PaginatedResponse(BaseModel, Generic[T]):
+class PaginatedResponse[T](BaseModel):
     items: list[T]
     total: int
     page: int
