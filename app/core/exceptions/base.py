@@ -37,7 +37,7 @@ class UnauthorizedError(AppException):
     status_code = status.HTTP_401_UNAUTHORIZED
     error_code = "UNAUTHORIZED"
     detail = "Authentication required."
-    headers = {"WWW-Authenticate": "Bearer"}
+    headers: ClassVar[dict[str, str] | None] = {"WWW-Authenticate": "Bearer"}
 
 
 class ForbiddenError(AppException):
