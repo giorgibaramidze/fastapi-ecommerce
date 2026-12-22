@@ -22,13 +22,13 @@ return {current, ttl}
 
 
 def get_client_ip(request: Request) -> str:
-    """Extract the real client IP forwarded by Nginx."""
-    forwarded_for = request.headers.get("X-Forwarded-For")
-    if forwarded_for:
-        return forwarded_for.split(",")[0].strip()
+    """Extract the real client IP forwarded by Nginx (prefer trusted X-Real-IP)."""
     real_ip = request.headers.get("X-Real-IP")
     if real_ip:
         return real_ip.strip()
+    forwarded_for = request.headers.get("X-Forwarded-For")
+    if forwarded_for:
+        return forwarded_for.split(",")[-1].strip()
     return request.client.host if request.client else "unknown"
 
 

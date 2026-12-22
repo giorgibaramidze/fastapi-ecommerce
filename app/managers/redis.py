@@ -65,7 +65,7 @@ class RedisManager:
 
     async def get_namespace_version(self, namespace: str) -> int:
         val = await self.client.get(f"cache_ver:{namespace}")
-        return int(val) if val is not None else 1
+        return int(val) if val is not None else 0
 
     async def bump_namespace_version(self, namespace: str) -> int:
         return int(await self.client.incr(f"cache_ver:{namespace}"))
