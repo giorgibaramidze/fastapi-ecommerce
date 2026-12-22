@@ -128,7 +128,7 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     """Cached singleton so .env is parsed only once per process."""
-    return Settings()
+    return Settings() # type: ignore[call-arg]
 
 
 settings = get_settings()

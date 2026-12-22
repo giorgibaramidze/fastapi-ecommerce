@@ -8,7 +8,7 @@ celery_app = Celery(
     backend=settings.CELERY_RESULT_BACKEND,
     include=[
         # Module task files will be registered here as we build them:
-        # "app.modules.auth.tasks",
+        "app.modules.auth.tasks",
         # "app.modules.users.tasks",
     ],
 )
@@ -33,6 +33,9 @@ celery_app.conf.update(
     broker_connection_retry_on_startup=True,
     # Named queues keep fast OTP emails from waiting behind slow image/PDF jobs
     task_default_queue="default",
+    task_routes={
+        "auth.*": {"queue": "emails"},
+    },
     # Periodic schedules (Celery Beat) — populated in later phases
     beat_schedule={},
 )
