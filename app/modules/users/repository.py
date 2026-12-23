@@ -1,10 +1,19 @@
+import json
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 
-from sqlalchemy import select
+import redis.asyncio as aioredis
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.modules.users.models import OAuthProvider, User, UserOAuthAccount, UserRole
+from app.modules.users.models import (
+    OAuthProvider,
+    User,
+    UserAddress,
+    UserOAuthAccount,
+    UserRole,
+)
 
 
 class UserRepository:
@@ -64,6 +73,25 @@ class UserRepository:
 
     async def update_password_hash(self, user: User, password_hash: str) -> User:
         user.password_hash = password_hash
+        await self.db.flush()
+        return user
+
+    async def update_profile(self, user: User, *, updates: dict[str, Any]) -> User:
+        for field, value in updates.items():
+            setattr(user, field, value)
+        await self.db.flush()
+        await self.db.refresh(user)
+        return user
+
+    async def update_avatar_key(self, user: User, avatar_key: str | None) -> User:
+        user.avatar_key = avatar_key
+        await self.db.flush()
+        return user
+
+    async def soft_delete(self, user: User) -> User:
+        user.deleted_at = datetime.now(UTC)
+        user.is_active = False
+        user.avatar_key = None
         await self.db.flush()
         return user
 
@@ -137,3 +165,119 @@ class UserOAuthRepository:
     async def delete(self, account: UserOAuthAccount) -> None:
         await self.db.delete(account)
         await self.db.flush()
+
+    async def delete_all_for_user(self, user_id: uuid.UUID) -> None:
+        stmt = delete(UserOAuthAccount).where(UserOAuthAccount.user_id == user_id)
+        await self.db.execute(stmt)
+        await self.db.flush()
+
+
+class UserAddressRepository:
+    """PostgreSQL data-access layer for UserAddress records (no commits)."""
+
+    def __init__(self, db: AsyncSession) -> None:
+        self.db = db
+
+    async def list_by_user(self, user_id: uuid.UUID) -> list[UserAddress]:
+        stmt = (
+            select(UserAddress)
+            .where(UserAddress.user_id == user_id)
+            .order_by(UserAddress.is_default.desc(), UserAddress.created_at.desc())
+        )
+        result = await self.db.scalars(stmt)
+        return list(result.all())
+
+    async def count_by_user(self, user_id: uuid.UUID) -> int:
+        stmt = select(func.count(UserAddress.id)).where(UserAddress.user_id == user_id)
+        return int(await self.db.scalar(stmt) or 0)
+
+    async def get_by_id_and_user(
+        self,
+        *,
+        address_id: uuid.UUID,
+        user_id: uuid.UUID,
+    ) -> UserAddress | None:
+        stmt = select(UserAddress).where(
+            UserAddress.id == address_id,
+            UserAddress.user_id == user_id,
+        )
+        return await self.db.scalar(stmt)
+
+    async def get_latest_for_user(self, user_id: uuid.UUID) -> UserAddress | None:
+        stmt = (
+            select(UserAddress)
+            .where(UserAddress.user_id == user_id)
+            .order_by(UserAddress.created_at.desc())
+            .limit(1)
+        )
+        return await self.db.scalar(stmt)
+
+    async def clear_default(self, user_id: uuid.UUID) -> None:
+        stmt = (
+            update(UserAddress)
+            .where(UserAddress.user_id == user_id, UserAddress.is_default.is_(True))
+            .values(is_default=False)
+        )
+        await self.db.execute(stmt)
+        await self.db.flush()
+
+    async def create(
+        self,
+        *,
+        user_id: uuid.UUID,
+        data: dict[str, Any],
+    ) -> UserAddress:
+        address = UserAddress(user_id=user_id, **data)
+        self.db.add(address)
+        await self.db.flush()
+        return address
+
+    async def update(
+        self,
+        address: UserAddress,
+        *,
+        updates: dict[str, Any],
+    ) -> UserAddress:
+        for field, value in updates.items():
+            setattr(address, field, value)
+        await self.db.flush()
+        await self.db.refresh(address)
+        return address
+
+    async def delete(self, address: UserAddress) -> None:
+        await self.db.delete(address)
+        await self.db.flush()
+
+
+class UserCacheRepository:
+    """Redis Cache-Aside repository for serialized user profiles."""
+
+    PROFILE_TTL_SECONDS = 300
+
+    def __init__(self, redis: aioredis.Redis) -> None:
+        self.redis = redis
+
+    @staticmethod
+    def _profile_key(user_id: uuid.UUID) -> str:
+        return f"user:profile:{user_id}"
+
+    async def get_profile(self, user_id: uuid.UUID) -> dict[str, Any] | None:
+        raw = await self.redis.get(self._profile_key(user_id))
+        if not isinstance(raw, str):
+            return None
+        return json.loads(raw)
+
+    async def set_profile(
+        self,
+        user_id: uuid.UUID,
+        payload: dict[str, Any],
+        ttl_seconds: int = PROFILE_TTL_SECONDS,
+    ) -> None:
+        await self.redis.set(
+            self._profile_key(user_id),
+            json.dumps(payload),
+            ex=ttl_seconds,
+        )
+
+    async def invalidate_profile(self, user_id: uuid.UUID) -> None:
+        await self.redis.delete(self._profile_key(user_id))
