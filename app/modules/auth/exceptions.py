@@ -2,6 +2,7 @@ from app.core.exceptions import (
     BadRequestError,
     ConflictError,
     ForbiddenError,
+    NotFoundError,
     RateLimitError,
     UnauthorizedError,
 )
@@ -55,3 +56,8 @@ class InvalidVerificationCode(BadRequestError):
 class VerificationResendCooldown(RateLimitError):
     error_code = "VERIFICATION_RESEND_COOLDOWN"
     detail = "Please wait before requesting a new verification code."
+
+
+class SessionNotFound(NotFoundError):
+    error_code = "SESSION_NOT_FOUND"
+    detail = "Session not found."

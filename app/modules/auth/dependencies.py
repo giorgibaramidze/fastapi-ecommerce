@@ -1,12 +1,25 @@
-from typing import Annotated
+import uuid
+from typing import Annotated, Any
 
+import jwt
 from fastapi import Depends
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from app.core.exceptions import ForbiddenError
+from app.core.security import decode_token
 from app.db.session import DBSessionDep
 from app.managers.redis import RedisDep
+from app.modules.auth.exceptions import (
+    EmailNotVerified,
+    InactiveAccount,
+    InvalidAccessToken,
+)
 from app.modules.auth.repository import AuthRedisRepository
 from app.modules.auth.service import AuthService
+from app.modules.users.models import User, UserRole
 from app.modules.users.repository import UserRepository
+
+bearer_scheme = HTTPBearer(auto_error=False)
 
 
 def get_auth_service(db: DBSessionDep, redis: RedisDep) -> AuthService:
@@ -19,3 +32,70 @@ def get_auth_service(db: DBSessionDep, redis: RedisDep) -> AuthService:
 
 
 AuthServiceDep = Annotated[AuthService, Depends(get_auth_service)]
+
+
+async def get_access_token_payload(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+    redis: RedisDep,
+) -> dict[str, Any]:
+    """Validate Bearer JWT signature, expiry, token type, and Redis JTI blacklist."""
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise InvalidAccessToken()
+
+    try:
+        payload = decode_token(credentials.credentials, expected_type="access")
+    except jwt.InvalidTokenError as exc:
+        raise InvalidAccessToken() from exc
+
+    jti = str(payload["jti"])
+    if await AuthRedisRepository(redis).is_token_blacklisted(jti):
+        raise InvalidAccessToken()
+
+    return payload
+
+
+AccessTokenPayloadDep = Annotated[dict[str, Any], Depends(get_access_token_payload)]
+
+
+async def get_current_user(
+    payload: AccessTokenPayloadDep,
+    db: DBSessionDep,
+) -> User:
+    """Load the active PostgreSQL User referenced by the validated access token."""
+    try:
+        user_id = uuid.UUID(str(payload["sub"]))
+    except ValueError as exc:
+        raise InvalidAccessToken() from exc
+
+    user = await UserRepository(db).get_active_by_id(user_id)
+    if user is None:
+        raise InvalidAccessToken()
+
+    if not user.is_active:
+        raise InactiveAccount()
+
+    return user
+
+
+CurrentUserDep = Annotated[User, Depends(get_current_user)]
+
+
+async def get_verified_user(current_user: CurrentUserDep) -> User:
+    if not current_user.is_verified:
+        raise EmailNotVerified()
+    return current_user
+
+
+VerifiedUserDep = Annotated[User, Depends(get_verified_user)]
+
+
+async def get_admin_user(current_user: VerifiedUserDep) -> User:
+    if current_user.role != UserRole.ADMIN:
+        raise ForbiddenError(
+            detail="Admin access required.",
+            error_code="ADMIN_REQUIRED",
+        )
+    return current_user
+
+
+AdminUserDep = Annotated[User, Depends(get_admin_user)]

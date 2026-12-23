@@ -1,18 +1,43 @@
+import logging
+import uuid
+from functools import lru_cache
+from typing import Any
+
+import jwt
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.security import ahash_password, generate_otp_code
+from app.core.security import (
+    ahash_password,
+    averify_password,
+    create_access_token,
+    create_refresh_token,
+    decode_token,
+    generate_otp_code,
+    get_token_remaining_ttl,
+    hash_password,
+    password_needs_rehash,
+)
 from app.modules.auth.exceptions import (
     EmailAlreadyRegistered,
     EmailAlreadyVerified,
+    EmailNotVerified,
+    InactiveAccount,
+    InvalidCredentials,
+    InvalidRefreshToken,
     InvalidVerificationCode,
+    RefreshTokenRevoked,
+    SessionNotFound,
     VerificationResendCooldown,
 )
 from app.modules.auth.repository import AuthRedisRepository
 from app.modules.auth.schemas import (
+    LoginRequest,
     RegisterRequest,
     ResendVerificationRequest,
+    SessionResponse,
+    TokenResponse,
     VerifyEmailRequest,
 )
 from app.modules.auth.tasks import send_verification_otp_email
@@ -21,9 +46,16 @@ from app.modules.users.repository import UserRepository
 
 EMAIL_VERIFY_NAMESPACE = "email_verify"
 
+logger = logging.getLogger(__name__)
+
+@lru_cache(maxsize=1)
+def _get_dummy_password_hash() -> str:
+    """Cached valid Argon2id hash used to equalize login timing on unknown emails."""
+    return hash_password("timing-attack-mitigation-placeholder")
+
 
 class AuthService:
-    """Business logic orchestrator for authentication workflows."""
+    """Business logic orchestrator for authentication & session workflows."""
 
     def __init__(
         self,
@@ -35,6 +67,8 @@ class AuthService:
         self.db = db
         self.user_repo = user_repo
         self.auth_repo = auth_repo
+
+    # --- Registration & Email Verification ---
 
     async def register(self, data: RegisterRequest) -> User:
         existing = await self.user_repo.get_active_by_email(data.email)
@@ -51,10 +85,8 @@ class AuthService:
                 last_name=data.last_name,
                 phone=data.phone,
             )
-            # Commit BEFORE dispatching Celery so the DB row is durable first
             await self.db.commit()
         except IntegrityError as exc:
-            # Guards against two concurrent /register requests with the same email
             await self.db.rollback()
             raise EmailAlreadyRegistered() from exc
 
@@ -81,7 +113,6 @@ class AuthService:
     async def verify_email(self, data: VerifyEmailRequest) -> None:
         user = await self.user_repo.get_active_by_email(data.email)
         if user is None:
-            # Same error as wrong OTP to prevent email enumeration
             raise InvalidVerificationCode()
 
         if user.is_verified:
@@ -103,7 +134,6 @@ class AuthService:
     async def resend_verification(self, data: ResendVerificationRequest) -> None:
         user = await self.user_repo.get_active_by_email(data.email)
         if user is None:
-            # Silent success prevents email enumeration
             return
 
         if user.is_verified:
@@ -133,3 +163,191 @@ class AuthService:
             first_name=user.first_name,
             otp_code=otp_code,
         )
+
+    # --- Login, Refresh Rotation & Multi-Device Sessions ---
+
+    async def _issue_token_pair(
+        self,
+        *,
+        user: User,
+        client_ip: str,
+        user_agent: str,
+    ) -> tuple[TokenResponse, str]:
+        """Create access + refresh JWTs and persist the device session in Redis."""
+        access_token, _, access_ttl = create_access_token(
+            subject=str(user.id),
+            role=user.role.value,
+        )
+        refresh_token, refresh_jti, refresh_ttl = create_refresh_token(
+            subject=str(user.id),
+        )
+        await self.auth_repo.create_session(
+            user_id=str(user.id),
+            jti=refresh_jti,
+            ip=client_ip,
+            user_agent=user_agent,
+            ttl_seconds=refresh_ttl,
+        )
+        return (
+            TokenResponse(access_token=access_token, expires_in=access_ttl),
+            refresh_token,
+        )
+
+    async def login(
+        self,
+        *,
+        data: LoginRequest,
+        client_ip: str,
+        user_agent: str,
+    ) -> tuple[TokenResponse, str]:
+        user = await self.user_repo.get_active_by_email(data.email)
+        if user is None or user.password_hash is None:
+            await averify_password(data.password, _get_dummy_password_hash())
+            raise InvalidCredentials()
+
+        if not await averify_password(data.password, user.password_hash):
+            raise InvalidCredentials()
+
+        if not user.is_active:
+            raise InactiveAccount()
+
+        if not user.is_verified:
+            raise EmailNotVerified()
+
+        # Silently upgrade Argon2id hash if security parameters were strengthened
+        if password_needs_rehash(user.password_hash):
+            upgraded_hash = await ahash_password(data.password)
+            await self.user_repo.update_password_hash(user, upgraded_hash)
+
+        await self.user_repo.update_last_login(user)
+        await self.db.commit()
+
+        return await self._issue_token_pair(
+            user=user,
+            client_ip=client_ip,
+            user_agent=user_agent,
+        )
+
+    async def refresh(
+        self,
+        *,
+        refresh_token: str | None,
+        client_ip: str,
+        user_agent: str,
+    ) -> tuple[TokenResponse, str]:
+        if not refresh_token:
+            raise InvalidRefreshToken()
+
+        try:
+            payload = decode_token(refresh_token, expected_type="refresh")
+            user_id_str = str(payload["sub"])
+            jti = str(payload["jti"])
+            user_id = uuid.UUID(user_id_str)
+        except (jwt.InvalidTokenError, ValueError) as exc:
+            raise InvalidRefreshToken() from exc
+
+        remaining_ttl = get_token_remaining_ttl(payload)
+
+        # Atomic reuse detection: if this refresh JTI was already rotated before -> THEFT!
+        first_use = await self.auth_repo.blacklist_token_once(jti, remaining_ttl)
+        if not first_use:
+            logger.warning(
+                "Refresh token reuse detected for user %s (jti=%s) — revoking all sessions.",
+                user_id_str,
+                jti,
+            )
+            await self.auth_repo.revoke_all_sessions(user_id_str)
+            raise RefreshTokenRevoked()
+
+        # Confirm this device session wasn't logged out or kicked remotely
+        if not await self.auth_repo.session_exists(user_id=user_id_str, jti=jti):
+            raise RefreshTokenRevoked()
+
+        await self.auth_repo.delete_session(user_id=user_id_str, jti=jti)
+
+        # Reload fresh User from PostgreSQL so role changes / bans apply immediately
+        user = await self.user_repo.get_active_by_id(user_id)
+        if user is None:
+            raise InvalidRefreshToken()
+
+        if not user.is_active:
+            await self.auth_repo.revoke_all_sessions(user_id_str)
+            raise InactiveAccount()
+
+        if not user.is_verified:
+            raise EmailNotVerified()
+
+        return await self._issue_token_pair(
+            user=user,
+            client_ip=client_ip,
+            user_agent=user_agent,
+        )
+
+    async def logout(
+        self,
+        *,
+        access_payload: dict[str, Any],
+        refresh_token: str | None,
+    ) -> None:
+        # Immediately invalidate the current short-lived access token
+        access_jti = str(access_payload["jti"])
+        access_ttl = get_token_remaining_ttl(access_payload)
+        await self.auth_repo.blacklist_token(access_jti, access_ttl)
+
+        # Remove only this device's refresh session (other devices stay logged in)
+        if refresh_token:
+            try:
+                refresh_payload = decode_token(refresh_token, expected_type="refresh")
+                if str(refresh_payload["sub"]) == str(access_payload["sub"]):
+                    await self.auth_repo.delete_session(
+                        user_id=str(access_payload["sub"]),
+                        jti=str(refresh_payload["jti"]),
+                    )
+            except jwt.InvalidTokenError:
+                pass
+
+    async def logout_all(
+        self,
+        *,
+        user_id: uuid.UUID,
+        access_payload: dict[str, Any],
+    ) -> None:
+        access_jti = str(access_payload["jti"])
+        access_ttl = get_token_remaining_ttl(access_payload)
+        await self.auth_repo.blacklist_token(access_jti, access_ttl)
+        await self.auth_repo.revoke_all_sessions(str(user_id))
+
+    async def list_sessions(
+        self,
+        *,
+        user_id: uuid.UUID,
+        refresh_token: str | None,
+    ) -> list[SessionResponse]:
+        current_jti: str | None = None
+        if refresh_token:
+            try:
+                refresh_payload = decode_token(refresh_token, expected_type="refresh")
+                if str(refresh_payload["sub"]) == str(user_id):
+                    current_jti = str(refresh_payload["jti"])
+            except jwt.InvalidTokenError:
+                pass
+
+        raw_sessions = await self.auth_repo.list_sessions(str(user_id))
+        return [
+            SessionResponse(
+                session_id=item["session_id"],
+                ip=item["ip"],
+                user_agent=item["user_agent"],
+                created_at=item["created_at"],
+                is_current=(item["session_id"] == current_jti),
+            )
+            for item in raw_sessions
+        ]
+
+    async def revoke_session(self, *, user_id: uuid.UUID, session_id: str) -> None:
+        deleted = await self.auth_repo.delete_session(
+            user_id=str(user_id),
+            jti=session_id,
+        )
+        if not deleted:
+            raise SessionNotFound()

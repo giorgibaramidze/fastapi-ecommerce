@@ -1,4 +1,5 @@
 import uuid
+from datetime import UTC, datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -53,5 +54,15 @@ class UserRepository:
 
     async def mark_verified(self, user: User) -> User:
         user.is_verified = True
+        await self.db.flush()
+        return user
+
+    async def update_last_login(self, user: User) -> User:
+        user.last_login_at = datetime.now(UTC)
+        await self.db.flush()
+        return user
+
+    async def update_password_hash(self, user: User, password_hash: str) -> User:
+        user.password_hash = password_hash
         await self.db.flush()
         return user

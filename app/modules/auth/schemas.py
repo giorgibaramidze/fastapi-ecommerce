@@ -44,7 +44,10 @@ class RegisterResponse(BaseModel):
     first_name: str
     last_name: str
     is_verified: bool
-    message: str = "Registration successful. Please verify your email with the 6-digit code sent to your inbox."
+    message: str = (
+        "Registration successful. Please verify your email "
+        "with the 6-digit code sent to your inbox."
+    )
 
 
 class VerifyEmailRequest(BaseModel):
@@ -64,3 +67,27 @@ class ResendVerificationRequest(BaseModel):
     @classmethod
     def normalize_email(cls, value: EmailStr) -> str:
         return str(value).strip().lower()
+
+
+class LoginRequest(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=1, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: EmailStr) -> str:
+        return str(value).strip().lower()
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_in: int
+
+
+class SessionResponse(BaseModel):
+    session_id: str
+    ip: str
+    user_agent: str
+    created_at: str
+    is_current: bool = False
