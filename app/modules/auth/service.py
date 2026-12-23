@@ -70,8 +70,42 @@ def _get_dummy_password_hash() -> str:
     return hash_password("timing-attack-mitigation-placeholder")
 
 
+class TokenSessionIssuer:
+    """Shared JWT pair + Redis device-session issuer used by AuthService and OAuthService."""
+
+    def __init__(self, auth_repo: AuthRedisRepository) -> None:
+        self.auth_repo = auth_repo
+
+    async def issue_token_pair(
+        self,
+        *,
+        user: User,
+        client_ip: str,
+        user_agent: str,
+    ) -> tuple[TokenResponse, str]:
+        """Create access + refresh JWTs and persist the device session in Redis."""
+        access_token, _, access_ttl = create_access_token(
+            subject=str(user.id),
+            role=user.role.value,
+        )
+        refresh_token, refresh_jti, refresh_ttl = create_refresh_token(
+            subject=str(user.id),
+        )
+        await self.auth_repo.create_session(
+            user_id=str(user.id),
+            jti=refresh_jti,
+            ip=client_ip,
+            user_agent=user_agent,
+            ttl_seconds=refresh_ttl,
+        )
+        return (
+            TokenResponse(access_token=access_token, expires_in=access_ttl),
+            refresh_token,
+        )
+
+
 class AuthService:
-    """Business logic orchestrator for authentication & session workflows."""
+    """Business logic for core credentials, OTP verification, passwords, and sessions."""
 
     def __init__(
         self,
@@ -79,14 +113,12 @@ class AuthService:
         db: AsyncSession,
         user_repo: UserRepository,
         auth_repo: AuthRedisRepository,
-        oauth_repo: UserOAuthRepository,
-        oauth_client: OAuthClient,
+        token_issuer: TokenSessionIssuer,
     ) -> None:
         self.db = db
         self.user_repo = user_repo
         self.auth_repo = auth_repo
-        self.oauth_repo = oauth_repo
-        self.oauth_client = oauth_client
+        self.token_issuer = token_issuer
 
     # --- Registration & Email Verification ---
 
@@ -186,33 +218,6 @@ class AuthService:
 
     # --- Login, Refresh Rotation & Multi-Device Sessions ---
 
-    async def _issue_token_pair(
-        self,
-        *,
-        user: User,
-        client_ip: str,
-        user_agent: str,
-    ) -> tuple[TokenResponse, str]:
-        """Create access + refresh JWTs and persist the device session in Redis."""
-        access_token, _, access_ttl = create_access_token(
-            subject=str(user.id),
-            role=user.role.value,
-        )
-        refresh_token, refresh_jti, refresh_ttl = create_refresh_token(
-            subject=str(user.id),
-        )
-        await self.auth_repo.create_session(
-            user_id=str(user.id),
-            jti=refresh_jti,
-            ip=client_ip,
-            user_agent=user_agent,
-            ttl_seconds=refresh_ttl,
-        )
-        return (
-            TokenResponse(access_token=access_token, expires_in=access_ttl),
-            refresh_token,
-        )
-
     async def login(
         self,
         *,
@@ -242,7 +247,7 @@ class AuthService:
         await self.user_repo.update_last_login(user)
         await self.db.commit()
 
-        return await self._issue_token_pair(
+        return await self.token_issuer.issue_token_pair(
             user=user,
             client_ip=client_ip,
             user_agent=user_agent,
@@ -297,7 +302,7 @@ class AuthService:
         if not user.is_verified:
             raise EmailNotVerified()
 
-        return await self._issue_token_pair(
+        return await self.token_issuer.issue_token_pair(
             user=user,
             client_ip=client_ip,
             user_agent=user_agent,
@@ -448,7 +453,25 @@ class AuthService:
         await self.auth_repo.revoke_all_sessions(str(user.id))
 
 
-        # --- Social Auth (Google & Facebook OAuth2) ---
+class OAuthService:
+    """Dedicated business logic for Social OAuth2 login, account linking, and unlinking."""
+
+    def __init__(
+        self,
+        *,
+        db: AsyncSession,
+        user_repo: UserRepository,
+        auth_repo: AuthRedisRepository,
+        oauth_repo: UserOAuthRepository,
+        oauth_client: OAuthClient,
+        token_issuer: TokenSessionIssuer,
+    ) -> None:
+        self.db = db
+        self.user_repo = user_repo
+        self.auth_repo = auth_repo
+        self.oauth_repo = oauth_repo
+        self.oauth_client = oauth_client
+        self.token_issuer = token_issuer
 
     async def get_oauth_login_url(
         self,
@@ -538,7 +561,7 @@ class AuthService:
             await self.db.rollback()
             raise OAuthExchangeError() from exc
 
-        return await self._issue_token_pair(
+        return await self.token_issuer.issue_token_pair(
             user=user,
             client_ip=client_ip,
             user_agent=user_agent,
