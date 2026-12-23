@@ -58,21 +58,31 @@ class Settings(BaseSettings):
     CELERY_BROKER_DB: int = 1
     CELERY_RESULT_BACKEND_DB: int = 2
 
-        # Security & JWT
+    # Security & JWT
     JWT_SECRET_KEY: str
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+    
     # Refresh Token Cookie
     REFRESH_COOKIE_NAME: str = "refresh_token"
     REFRESH_COOKIE_SECURE: bool = False
     REFRESH_COOKIE_SAMESITE: Literal["lax", "strict", "none"] = "lax"
     REFRESH_COOKIE_PATH: str = "/api/v1/auth"
+
     # OTP
     OTP_EXPIRE_SECONDS: int = 600
     OTP_RESEND_COOLDOWN_SECONDS: int = 60
     OTP_MAX_ATTEMPTS: int = 5
 
+    # Social Auth (OAuth2 — Google & Facebook)
+    GOOGLE_CLIENT_ID: str = ""
+    GOOGLE_CLIENT_SECRET: str = ""
+    GOOGLE_REDIRECT_URI: str = "http://localhost/api/v1/auth/oauth/google/callback"
+    FACEBOOK_CLIENT_ID: str = ""
+    FACEBOOK_CLIENT_SECRET: str = ""
+    FACEBOOK_REDIRECT_URI: str = "http://localhost/api/v1/auth/oauth/facebook/callback"
+    OAUTH_STATE_EXPIRE_SECONDS: int = 600
 
     @field_validator("JWT_SECRET_KEY")
     @classmethod
@@ -128,7 +138,7 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     """Cached singleton so .env is parsed only once per process."""
-    return Settings() # type: ignore[call-arg]
+    return Settings()  # type: ignore[call-arg]
 
 
 settings = get_settings()

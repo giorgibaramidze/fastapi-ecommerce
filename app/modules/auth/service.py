@@ -1,4 +1,5 @@
 import logging
+import secrets
 import uuid
 from functools import lru_cache
 from typing import Any
@@ -20,25 +21,32 @@ from app.core.security import (
     password_needs_rehash,
 )
 from app.modules.auth.exceptions import (
+    CannotUnlinkLastAuthMethod,
     EmailAlreadyRegistered,
     EmailAlreadyVerified,
     EmailNotVerified,
     InactiveAccount,
     IncorrectCurrentPassword,
     InvalidCredentials,
+    InvalidOAuthState,
     InvalidRefreshToken,
     InvalidResetCode,
     InvalidVerificationCode,
+    OAuthAccountNotFound,
+    OAuthExchangeError,
     PasswordResetCooldown,
     RefreshTokenRevoked,
     SessionNotFound,
     VerificationResendCooldown,
 )
+from app.modules.auth.oauth import OAuthClient
 from app.modules.auth.repository import AuthRedisRepository
 from app.modules.auth.schemas import (
     ChangePasswordRequest,
     ForgotPasswordRequest,
     LoginRequest,
+    OAuthAccountResponse,
+    OAuthLoginResponse,
     RegisterRequest,
     ResendVerificationRequest,
     ResetPasswordRequest,
@@ -47,8 +55,8 @@ from app.modules.auth.schemas import (
     VerifyEmailRequest,
 )
 from app.modules.auth.tasks import send_password_reset_otp_email, send_verification_otp_email
-from app.modules.users.models import User
-from app.modules.users.repository import UserRepository
+from app.modules.users.models import OAuthProvider, User
+from app.modules.users.repository import UserOAuthRepository, UserRepository
 
 EMAIL_VERIFY_NAMESPACE = "email_verify"
 PWD_RESET_NAMESPACE = "pwd_reset"
@@ -71,10 +79,14 @@ class AuthService:
         db: AsyncSession,
         user_repo: UserRepository,
         auth_repo: AuthRedisRepository,
+        oauth_repo: UserOAuthRepository,
+        oauth_client: OAuthClient,
     ) -> None:
         self.db = db
         self.user_repo = user_repo
         self.auth_repo = auth_repo
+        self.oauth_repo = oauth_repo
+        self.oauth_client = oauth_client
 
     # --- Registration & Email Verification ---
 
@@ -434,3 +446,126 @@ class AuthService:
         access_ttl = get_token_remaining_ttl(access_payload)
         await self.auth_repo.blacklist_token(access_jti, access_ttl)
         await self.auth_repo.revoke_all_sessions(str(user.id))
+
+
+        # --- Social Auth (Google & Facebook OAuth2) ---
+
+    async def get_oauth_login_url(
+        self,
+        *,
+        provider: OAuthProvider,
+    ) -> OAuthLoginResponse:
+        state = secrets.token_urlsafe(32)
+        authorization_url = self.oauth_client.build_authorization_url(
+            provider=provider,
+            state=state,
+        )
+        await self.auth_repo.store_oauth_state(
+            state=state,
+            provider=provider.value,
+            ttl_seconds=settings.OAUTH_STATE_EXPIRE_SECONDS,
+        )
+        return OAuthLoginResponse(
+            provider=provider,
+            authorization_url=authorization_url,
+        )
+
+    async def oauth_callback(
+        self,
+        *,
+        provider: OAuthProvider,
+        code: str,
+        state: str,
+        client_ip: str,
+        user_agent: str,
+    ) -> tuple[TokenResponse, str]:
+        # 1. Atomically consume one-time CSRF state BEFORE hitting Google/Facebook
+        valid_state = await self.auth_repo.consume_oauth_state(
+            state=state,
+            provider=provider.value,
+        )
+        if not valid_state:
+            raise InvalidOAuthState()
+
+        # 2. Server-to-server code -> token -> normalized verified profile
+        profile = await self.oauth_client.exchange_code_for_profile(
+            provider=provider,
+            code=code,
+        )
+
+        # 3. Resolve existing linked account, auto-link by verified email, or create new user
+        try:
+            oauth_account = await self.oauth_repo.get_by_provider_account(
+                provider=provider,
+                provider_user_id=profile.provider_user_id,
+            )
+
+            if oauth_account is not None:
+                user = await self.user_repo.get_active_by_id(oauth_account.user_id)
+                if user is None or not user.is_active:
+                    raise InactiveAccount()
+                if oauth_account.provider_email != profile.email:
+                    await self.oauth_repo.update_provider_email(
+                        oauth_account,
+                        profile.email,
+                    )
+            else:
+                user = await self.user_repo.get_active_by_email(profile.email)
+                if user is not None:
+                    if not user.is_active:
+                        raise InactiveAccount()
+                    if not user.is_verified:
+                        await self.user_repo.mark_verified(user)
+                else:
+                    user = await self.user_repo.create(
+                        email=profile.email,
+                        password_hash=None,
+                        first_name=profile.first_name,
+                        last_name=profile.last_name,
+                        is_verified=True,
+                    )
+
+                await self.oauth_repo.create(
+                    user_id=user.id,
+                    provider=provider,
+                    provider_user_id=profile.provider_user_id,
+                    provider_email=profile.email,
+                )
+
+            await self.user_repo.update_last_login(user)
+            await self.db.commit()
+        except IntegrityError as exc:
+            await self.db.rollback()
+            raise OAuthExchangeError() from exc
+
+        return await self._issue_token_pair(
+            user=user,
+            client_ip=client_ip,
+            user_agent=user_agent,
+        )
+
+    async def list_oauth_accounts(
+        self,
+        *,
+        user_id: uuid.UUID,
+    ) -> list[OAuthAccountResponse]:
+        accounts = await self.oauth_repo.list_by_user(user_id)
+        return [OAuthAccountResponse.model_validate(acc) for acc in accounts]
+
+    async def unlink_oauth_account(
+        self,
+        *,
+        user: User,
+        provider: OAuthProvider,
+    ) -> None:
+        accounts = await self.oauth_repo.list_by_user(user.id)
+        target = next((acc for acc in accounts if acc.provider == provider), None)
+        if target is None:
+            raise OAuthAccountNotFound()
+
+        # Account Lockout Guard: never leave a user with zero login methods
+        if user.password_hash is None and len(accounts) <= 1:
+            raise CannotUnlinkLastAuthMethod()
+
+        await self.oauth_repo.delete(target)
+        await self.db.commit()

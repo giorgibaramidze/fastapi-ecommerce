@@ -1,4 +1,6 @@
-from fastapi import APIRouter, Depends, Request, Response, status
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 
 from app.core.config import settings
 from app.core.rate_limit import get_client_ip, rate_limit
@@ -13,6 +15,8 @@ from app.modules.auth.schemas import (
     ChangePasswordRequest,
     ForgotPasswordRequest,
     LoginRequest,
+    OAuthAccountResponse,
+    OAuthLoginResponse,
     RegisterRequest,
     RegisterResponse,
     ResendVerificationRequest,
@@ -21,6 +25,7 @@ from app.modules.auth.schemas import (
     TokenResponse,
     VerifyEmailRequest,
 )
+from app.modules.users.models import OAuthProvider
 
 router = APIRouter(prefix="/auth", tags=["Auth"])
 
@@ -226,3 +231,61 @@ async def change_password(
     )
     clear_refresh_cookie(response)
     return MessageResponse(message="Password changed successfully. Please log in again.")
+
+
+@router.get("/oauth/accounts", response_model=list[OAuthAccountResponse])
+async def list_oauth_accounts(
+    current_user: CurrentUserDep,
+    service: AuthServiceDep,
+) -> list[OAuthAccountResponse]:
+    return await service.list_oauth_accounts(user_id=current_user.id)
+
+
+@router.get(
+    "/oauth/{provider}/login",
+    response_model=OAuthLoginResponse,
+    dependencies=[
+        Depends(rate_limit(scope="auth:oauth_login", max_requests=20, window_seconds=60))
+    ],
+)
+async def oauth_login(
+    provider: OAuthProvider,
+    service: AuthServiceDep,
+) -> OAuthLoginResponse:
+    return await service.get_oauth_login_url(provider=provider)
+
+
+@router.get(
+    "/oauth/{provider}/callback",
+    response_model=TokenResponse,
+    dependencies=[
+        Depends(rate_limit(scope="auth:oauth_callback", max_requests=20, window_seconds=60))
+    ],
+)
+async def oauth_callback(
+    provider: OAuthProvider,
+    code: Annotated[str, Query(min_length=1, max_length=2048)],
+    state: Annotated[str, Query(min_length=1, max_length=256)],
+    request: Request,
+    response: Response,
+    service: AuthServiceDep,
+) -> TokenResponse:
+    token_response, refresh_token = await service.oauth_callback(
+        provider=provider,
+        code=code,
+        state=state,
+        client_ip=get_client_ip(request),
+        user_agent=request.headers.get("User-Agent", "unknown"),
+    )
+    set_refresh_cookie(response, refresh_token)
+    return token_response
+
+
+@router.delete("/oauth/{provider}", response_model=MessageResponse)
+async def unlink_oauth_account(
+    provider: OAuthProvider,
+    current_user: CurrentUserDep,
+    service: AuthServiceDep,
+) -> MessageResponse:
+    await service.unlink_oauth_account(user=current_user, provider=provider)
+    return MessageResponse(message=f"{provider.value.capitalize()} account unlinked successfully.")

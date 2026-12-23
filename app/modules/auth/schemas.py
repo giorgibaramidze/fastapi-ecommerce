@@ -1,7 +1,10 @@
 import re
 import uuid
+from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+
+from app.modules.users.models import OAuthProvider
 
 
 def _validate_password_strength(value: str) -> str:
@@ -131,3 +134,16 @@ class ChangePasswordRequest(BaseModel):
     @classmethod
     def validate_new_password(cls, value: str) -> str:
         return _validate_password_strength(value)
+
+
+class OAuthLoginResponse(BaseModel):
+    provider: OAuthProvider
+    authorization_url: str
+
+
+class OAuthAccountResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    provider: OAuthProvider
+    provider_email: str | None
+    created_at: datetime

@@ -191,3 +191,29 @@ class AuthRedisRepository:
         keys_to_delete.append(index_key)
         await self.redis.delete(*keys_to_delete)
         return len(jtis)
+
+        # --- OAuth2 One-Time CSRF State ---
+
+    @staticmethod
+    def _oauth_state_key(state: str) -> str:
+        return f"auth:oauth_state:{state}"
+
+    async def store_oauth_state(
+        self,
+        *,
+        state: str,
+        provider: str,
+        ttl_seconds: int,
+    ) -> None:
+        await self.redis.set(
+            self._oauth_state_key(state),
+            provider,
+            ex=ttl_seconds,
+        )
+
+    async def consume_oauth_state(self, *, state: str, provider: str) -> bool:
+        """Atomically read and delete a one-time OAuth CSRF state via Redis GETDEL."""
+        stored_provider = await self.redis.getdel(self._oauth_state_key(state))
+        if not isinstance(stored_provider, str):
+            return False
+        return stored_provider == provider

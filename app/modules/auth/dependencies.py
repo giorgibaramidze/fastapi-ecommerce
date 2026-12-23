@@ -14,20 +14,35 @@ from app.modules.auth.exceptions import (
     InactiveAccount,
     InvalidAccessToken,
 )
+from app.modules.auth.oauth import OAuthClient
 from app.modules.auth.repository import AuthRedisRepository
 from app.modules.auth.service import AuthService
 from app.modules.users.models import User, UserRole
-from app.modules.users.repository import UserRepository
+from app.modules.users.repository import UserOAuthRepository, UserRepository
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
-def get_auth_service(db: DBSessionDep, redis: RedisDep) -> AuthService:
-    """Assemble AuthService with its PostgreSQL and Redis repositories."""
+def get_oauth_client() -> OAuthClient:
+    """Provide the OAuth2 HTTP client (easily overridden with MockTransport in tests)."""
+    return OAuthClient()
+
+
+OAuthClientDep = Annotated[OAuthClient, Depends(get_oauth_client)]
+
+
+def get_auth_service(
+    db: DBSessionDep,
+    redis: RedisDep,
+    oauth_client: OAuthClientDep,
+) -> AuthService:
+    """Assemble AuthService with its PostgreSQL, Redis, and OAuth dependencies."""
     return AuthService(
         db=db,
         user_repo=UserRepository(db),
         auth_repo=AuthRedisRepository(redis),
+        oauth_repo=UserOAuthRepository(db),
+        oauth_client=oauth_client,
     )
 
 

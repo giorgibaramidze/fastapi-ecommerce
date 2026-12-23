@@ -1,4 +1,7 @@
+from fastapi import status
+
 from app.core.exceptions import (
+    AppException,
     BadRequestError,
     ConflictError,
     ForbiddenError,
@@ -76,3 +79,37 @@ class PasswordResetCooldown(RateLimitError):
 class IncorrectCurrentPassword(BadRequestError):
     error_code = "INCORRECT_CURRENT_PASSWORD"
     detail = "Current password is incorrect."
+
+
+class OAuthProviderNotConfigured(AppException):
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    error_code = "OAUTH_PROVIDER_NOT_CONFIGURED"
+    detail = "This social login provider is not configured."
+
+
+class InvalidOAuthState(BadRequestError):
+    error_code = "INVALID_OAUTH_STATE"
+    detail = "Invalid or expired OAuth state token."
+
+
+class OAuthExchangeError(AppException):
+    status_code = status.HTTP_502_BAD_GATEWAY
+    error_code = "OAUTH_EXCHANGE_ERROR"
+    detail = "Failed to authenticate with the social login provider."
+
+
+class OAuthEmailUnavailable(BadRequestError):
+    error_code = "OAUTH_EMAIL_UNAVAILABLE"
+    detail = "A verified email address is required from the social login provider."
+
+
+class OAuthAccountNotFound(NotFoundError):
+    error_code = "OAUTH_ACCOUNT_NOT_FOUND"
+    detail = "Linked social account not found."
+
+
+class CannotUnlinkLastAuthMethod(BadRequestError):
+    error_code = "CANNOT_UNLINK_LAST_AUTH_METHOD"
+    detail = (
+        "Cannot unlink your only login method. Set a password first or link another provider."
+    )
