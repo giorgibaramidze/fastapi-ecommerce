@@ -1,5 +1,6 @@
 import uuid
 
+import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -11,6 +12,7 @@ from app.modules.users.repository import (
     UserOAuthRepository,
     UserRepository,
 )
+from scripts.seed_admin import seed_admin
 
 
 async def _create_user(
@@ -245,3 +247,32 @@ async def test_admin_ban_revokes_sessions_and_blocks_self_lockout(
             headers={"Authorization": f"Bearer {new_admin_token}"},
         )
     ).status_code == 200
+
+
+async def test_seed_admin_rejects_local_email_and_admin_list_handles_legacy_emails(
+    client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    with pytest.raises(ValueError, match="Invalid admin email"):
+        await seed_admin(
+            email="admin@shop.local",
+            password="StrongAdmin1",
+            first_name="Store",
+            last_name="Admin",
+        )
+
+    _, admin_token = await _create_user(
+        db_session,
+        email="realadmin@example.com",
+        role=UserRole.ADMIN,
+    )
+    # Even if a legacy .local email exists in DB, GET /admin/users must NEVER crash with 500!
+    await _create_user(db_session, email="legacy@internal.local")
+
+    resp = await client.get(
+        "/api/v1/admin/users",
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+    assert resp.status_code == 200
+    emails = {item["email"] for item in resp.json()["items"]}
+    assert "legacy@internal.local" in emails
