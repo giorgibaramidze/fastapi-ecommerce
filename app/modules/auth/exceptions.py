@@ -61,3 +61,18 @@ class VerificationResendCooldown(RateLimitError):
 class SessionNotFound(NotFoundError):
     error_code = "SESSION_NOT_FOUND"
     detail = "Session not found."
+
+
+class InvalidResetCode(BadRequestError):
+    error_code = "INVALID_RESET_CODE"
+    detail = "Invalid or expired password reset code."
+
+
+class PasswordResetCooldown(RateLimitError):
+    error_code = "PASSWORD_RESET_COOLDOWN"
+    detail = "Please wait before requesting a new password reset code."
+
+
+class IncorrectCurrentPassword(BadRequestError):
+    error_code = "INCORRECT_CURRENT_PASSWORD"
+    detail = "Current password is incorrect."

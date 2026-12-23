@@ -24,29 +24,37 @@ from app.modules.auth.exceptions import (
     EmailAlreadyVerified,
     EmailNotVerified,
     InactiveAccount,
+    IncorrectCurrentPassword,
     InvalidCredentials,
     InvalidRefreshToken,
+    InvalidResetCode,
     InvalidVerificationCode,
+    PasswordResetCooldown,
     RefreshTokenRevoked,
     SessionNotFound,
     VerificationResendCooldown,
 )
 from app.modules.auth.repository import AuthRedisRepository
 from app.modules.auth.schemas import (
+    ChangePasswordRequest,
+    ForgotPasswordRequest,
     LoginRequest,
     RegisterRequest,
     ResendVerificationRequest,
+    ResetPasswordRequest,
     SessionResponse,
     TokenResponse,
     VerifyEmailRequest,
 )
-from app.modules.auth.tasks import send_verification_otp_email
+from app.modules.auth.tasks import send_password_reset_otp_email, send_verification_otp_email
 from app.modules.users.models import User
 from app.modules.users.repository import UserRepository
 
 EMAIL_VERIFY_NAMESPACE = "email_verify"
+PWD_RESET_NAMESPACE = "pwd_reset"
 
 logger = logging.getLogger(__name__)
+
 
 @lru_cache(maxsize=1)
 def _get_dummy_password_hash() -> str:
@@ -351,3 +359,78 @@ class AuthService:
         )
         if not deleted:
             raise SessionNotFound()
+
+    # --- Password Reset (6-Digit OTP) & Change Password ---
+    async def forgot_password(self, data: ForgotPasswordRequest) -> None:
+        # Enforce cooldown BEFORE checking user existence so attackers cannot
+        # distinguish existing vs non-existent emails by hitting 429 vs 200!
+        acquired = await self.auth_repo.acquire_otp_cooldown(
+            namespace=PWD_RESET_NAMESPACE,
+            email=data.email,
+            cooldown_seconds=settings.OTP_RESEND_COOLDOWN_SECONDS,
+        )
+        if not acquired:
+            retry_after = await self.auth_repo.get_otp_cooldown_ttl(
+                namespace=PWD_RESET_NAMESPACE,
+                email=data.email,
+            )
+            raise PasswordResetCooldown(retry_after=retry_after)
+        user = await self.user_repo.get_active_by_email(data.email)
+        if user is None or not user.is_active:
+            return
+        otp_code = generate_otp_code(6)
+        await self.auth_repo.store_otp(
+            namespace=PWD_RESET_NAMESPACE,
+            email=user.email,
+            code=otp_code,
+            ttl_seconds=settings.OTP_EXPIRE_SECONDS,
+        )
+        send_password_reset_otp_email.delay(  # type: ignore[attr-defined]
+            to_email=user.email,
+            first_name=user.first_name,
+            otp_code=otp_code,
+        )
+
+    async def reset_password(self, data: ResetPasswordRequest) -> None:
+        user = await self.user_repo.get_active_by_email(data.email)
+        if user is None or not user.is_active:
+            raise InvalidResetCode()
+        is_valid = await self.auth_repo.verify_otp(
+            namespace=PWD_RESET_NAMESPACE,
+            email=user.email,
+            code=data.code,
+            max_attempts=settings.OTP_MAX_ATTEMPTS,
+            ttl_seconds=settings.OTP_EXPIRE_SECONDS,
+        )
+        if not is_valid:
+            raise InvalidResetCode()
+        new_hash = await ahash_password(data.new_password)
+        await self.user_repo.update_password_hash(user, new_hash)
+        if not user.is_verified:
+            # Proving inbox ownership via reset OTP also confirms email ownership
+            await self.user_repo.mark_verified(user)
+        await self.db.commit()
+        # Revoke every active device session immediately after password reset
+        await self.auth_repo.revoke_all_sessions(str(user.id))
+        logger.info("Password reset completed for user %s — all sessions revoked.", user.id)
+
+    async def change_password(
+        self,
+        *,
+        user: User,
+        data: ChangePasswordRequest,
+        access_payload: dict[str, Any],
+    ) -> None:
+        if user.password_hash is not None:
+            if not data.current_password:
+                raise IncorrectCurrentPassword()
+            if not await averify_password(data.current_password, user.password_hash):
+                raise IncorrectCurrentPassword()
+        new_hash = await ahash_password(data.new_password)
+        await self.user_repo.update_password_hash(user, new_hash)
+        await self.db.commit()
+        # Invalidate current access token + all refresh sessions so every device re-authenticates
+        access_jti = str(access_payload["jti"])
+        access_ttl = get_token_remaining_ttl(access_payload)
+        await self.auth_repo.blacklist_token(access_jti, access_ttl)
+        await self.auth_repo.revoke_all_sessions(str(user.id))

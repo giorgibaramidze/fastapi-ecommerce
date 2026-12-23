@@ -5,9 +5,9 @@ from fastapi import status
 
 class AppException(Exception):
     status_code: ClassVar[int] = status.HTTP_400_BAD_REQUEST
-    error_code: ClassVar[str] = "APPLICATION_ERROR"
-    detail: ClassVar[str] = "Application error."
-    headers: ClassVar[dict[str, str] | None] = None
+    error_code: str = "APPLICATION_ERROR"
+    detail: str = "Application error."
+    default_headers: ClassVar[dict[str, str] | None] = None
 
     def __init__(
         self,
@@ -19,8 +19,7 @@ class AppException(Exception):
         self.detail = detail or self.__class__.detail
         self.error_code = error_code or self.__class__.error_code
         # Copy class-level headers so instances never share mutable dict state
-        default_headers = self.__class__.headers
-        merged_headers = dict(default_headers) if default_headers else {}
+        merged_headers = dict(self.default_headers) if self.default_headers else {}
         if headers:
             merged_headers.update(headers)
         self.headers: dict[str, str] | None = merged_headers or None
@@ -37,7 +36,7 @@ class UnauthorizedError(AppException):
     status_code = status.HTTP_401_UNAUTHORIZED
     error_code = "UNAUTHORIZED"
     detail = "Authentication required."
-    headers: ClassVar[dict[str, str] | None] = {"WWW-Authenticate": "Bearer"}
+    default_headers: ClassVar[dict[str, str] | None] = {"WWW-Authenticate": "Bearer"}
 
 
 class ForbiddenError(AppException):

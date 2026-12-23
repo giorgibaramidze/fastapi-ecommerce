@@ -10,10 +10,13 @@ from app.modules.auth.dependencies import (
     CurrentUserDep,
 )
 from app.modules.auth.schemas import (
+    ChangePasswordRequest,
+    ForgotPasswordRequest,
     LoginRequest,
     RegisterRequest,
     RegisterResponse,
     ResendVerificationRequest,
+    ResetPasswordRequest,
     SessionResponse,
     TokenResponse,
     VerifyEmailRequest,
@@ -166,3 +169,60 @@ async def revoke_session(
         session_id=session_id,
     )
     return MessageResponse(message="Session revoked successfully.")
+
+
+@router.post(
+    "/forgot-password",
+    response_model=MessageResponse,
+    dependencies=[
+        Depends(rate_limit(scope="auth:forgot_password", max_requests=5, window_seconds=60))
+    ],
+)
+async def forgot_password(
+    payload: ForgotPasswordRequest,
+    service: AuthServiceDep,
+) -> MessageResponse:
+    await service.forgot_password(payload)
+    return MessageResponse(
+        message="If an active account exists for this email, a password reset code has been sent."
+    )
+
+
+@router.post(
+    "/reset-password",
+    response_model=MessageResponse,
+    dependencies=[
+        Depends(rate_limit(scope="auth:reset_password", max_requests=10, window_seconds=60))
+    ],
+)
+async def reset_password(
+    payload: ResetPasswordRequest,
+    response: Response,
+    service: AuthServiceDep,
+) -> MessageResponse:
+    await service.reset_password(payload)
+    clear_refresh_cookie(response)
+    return MessageResponse(message="Password has been reset successfully. Please log in again.")
+
+
+@router.post(
+    "/change-password",
+    response_model=MessageResponse,
+    dependencies=[
+        Depends(rate_limit(scope="auth:change_password", max_requests=5, window_seconds=60))
+    ],
+)
+async def change_password(
+    payload: ChangePasswordRequest,
+    response: Response,
+    current_user: CurrentUserDep,
+    access_payload: AccessTokenPayloadDep,
+    service: AuthServiceDep,
+) -> MessageResponse:
+    await service.change_password(
+        user=current_user,
+        data=payload,
+        access_payload=access_payload,
+    )
+    clear_refresh_cookie(response)
+    return MessageResponse(message="Password changed successfully. Please log in again.")
