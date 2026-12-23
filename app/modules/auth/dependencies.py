@@ -16,7 +16,7 @@ from app.modules.auth.exceptions import (
 )
 from app.modules.auth.oauth import OAuthClient
 from app.modules.auth.repository import AuthRedisRepository
-from app.modules.auth.service import AuthService
+from app.modules.auth.service import AuthService, OAuthService, TokenSessionIssuer
 from app.modules.users.models import User, UserRole
 from app.modules.users.repository import UserOAuthRepository, UserRepository
 
@@ -34,19 +34,36 @@ OAuthClientDep = Annotated[OAuthClient, Depends(get_oauth_client)]
 def get_auth_service(
     db: DBSessionDep,
     redis: RedisDep,
-    oauth_client: OAuthClientDep,
 ) -> AuthService:
-    """Assemble AuthService with its PostgreSQL, Redis, and OAuth dependencies."""
+    """Assemble AuthService with only its PostgreSQL, Redis, and TokenIssuer dependencies."""
+    auth_repo = AuthRedisRepository(redis)
     return AuthService(
         db=db,
         user_repo=UserRepository(db),
-        auth_repo=AuthRedisRepository(redis),
+        auth_repo=auth_repo,
+        token_issuer=TokenSessionIssuer(auth_repo),
+    )
+
+
+def get_oauth_service(
+    db: DBSessionDep,
+    redis: RedisDep,
+    oauth_client: OAuthClientDep,
+) -> OAuthService:
+    """Assemble OAuthService with its PostgreSQL, Redis, OAuthClient, and TokenIssuer deps."""
+    auth_repo = AuthRedisRepository(redis)
+    return OAuthService(
+        db=db,
+        user_repo=UserRepository(db),
+        auth_repo=auth_repo,
         oauth_repo=UserOAuthRepository(db),
         oauth_client=oauth_client,
+        token_issuer=TokenSessionIssuer(auth_repo),
     )
 
 
 AuthServiceDep = Annotated[AuthService, Depends(get_auth_service)]
+OAuthServiceDep = Annotated[OAuthService, Depends(get_oauth_service)]
 
 
 async def get_access_token_payload(

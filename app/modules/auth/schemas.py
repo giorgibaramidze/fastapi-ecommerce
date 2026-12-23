@@ -47,7 +47,7 @@ class RegisterResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
-    email: EmailStr
+    email: str
     first_name: str
     last_name: str
     is_verified: bool

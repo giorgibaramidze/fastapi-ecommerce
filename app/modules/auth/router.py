@@ -10,6 +10,7 @@ from app.modules.auth.dependencies import (
     AccessTokenPayloadDep,
     AuthServiceDep,
     CurrentUserDep,
+    OAuthServiceDep,
 )
 from app.modules.auth.schemas import (
     ChangePasswordRequest,
@@ -236,7 +237,7 @@ async def change_password(
 @router.get("/oauth/accounts", response_model=list[OAuthAccountResponse])
 async def list_oauth_accounts(
     current_user: CurrentUserDep,
-    service: AuthServiceDep,
+    service: OAuthServiceDep,
 ) -> list[OAuthAccountResponse]:
     return await service.list_oauth_accounts(user_id=current_user.id)
 
@@ -250,7 +251,7 @@ async def list_oauth_accounts(
 )
 async def oauth_login(
     provider: OAuthProvider,
-    service: AuthServiceDep,
+    service: OAuthServiceDep,
 ) -> OAuthLoginResponse:
     return await service.get_oauth_login_url(provider=provider)
 
@@ -268,7 +269,7 @@ async def oauth_callback(
     state: Annotated[str, Query(min_length=1, max_length=256)],
     request: Request,
     response: Response,
-    service: AuthServiceDep,
+    service: OAuthServiceDep,
 ) -> TokenResponse:
     token_response, refresh_token = await service.oauth_callback(
         provider=provider,
@@ -285,7 +286,7 @@ async def oauth_callback(
 async def unlink_oauth_account(
     provider: OAuthProvider,
     current_user: CurrentUserDep,
-    service: AuthServiceDep,
+    service: OAuthServiceDep,
 ) -> MessageResponse:
     await service.unlink_oauth_account(user=current_user, provider=provider)
     return MessageResponse(message=f"{provider.value.capitalize()} account unlinked successfully.")

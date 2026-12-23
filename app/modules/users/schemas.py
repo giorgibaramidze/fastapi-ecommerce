@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.modules.users.models import OAuthProvider, UserRole
 
@@ -32,7 +32,7 @@ def _normalize_country_code(value: str) -> str:
 
 class UserProfileResponse(BaseModel):
     id: uuid.UUID
-    email: EmailStr
+    email: str
     first_name: str
     last_name: str
     phone: str | None
@@ -157,7 +157,7 @@ class AddressResponse(BaseModel):
 
 class AdminUserResponse(BaseModel):
     id: uuid.UUID
-    email: EmailStr
+    email: str
     first_name: str
     last_name: str
     phone: str | None

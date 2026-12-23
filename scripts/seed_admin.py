@@ -2,6 +2,8 @@ import argparse
 import asyncio
 import logging
 
+from pydantic import EmailStr, TypeAdapter, ValidationError
+
 from app.core.logging import setup_logging
 from app.core.security import ahash_password
 from app.db.session import AsyncSessionLocal, engine
@@ -10,6 +12,7 @@ from app.modules.users.repository import UserRepository
 
 setup_logging()
 logger = logging.getLogger(__name__)
+_email_adapter: TypeAdapter[EmailStr] = TypeAdapter(EmailStr)
 
 
 async def seed_admin(
@@ -20,13 +23,18 @@ async def seed_admin(
     last_name: str,
 ) -> None:
     """Idempotently create or promote an initial verified Admin user."""
+    try:
+        normalized_email = str(_email_adapter.validate_python(email)).strip().lower()
+    except ValidationError as exc:
+        raise ValueError(
+            f"Invalid admin email '{email}': must be a valid RFC email (avoid .local domains)."
+        ) from exc
     if len(password) < 8:
         raise ValueError("Admin password must be at least 8 characters long.")
-
     try:
         async with AsyncSessionLocal() as session:
             repo = UserRepository(session)
-            existing = await repo.get_active_by_email(email)
+            existing = await repo.get_active_by_email(normalized_email)
             if existing is not None:
                 await repo.admin_update(
                     existing,
@@ -42,7 +50,7 @@ async def seed_admin(
 
             password_hash = await ahash_password(password)
             user = await repo.create(
-                email=email,
+                email=normalized_email,
                 password_hash=password_hash,
                 first_name=first_name,
                 last_name=last_name,
