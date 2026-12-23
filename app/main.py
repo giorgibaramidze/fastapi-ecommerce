@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -54,29 +55,44 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    @app.get("/health/live", tags=["System"])
+    async def liveness_check() -> dict[str, str]:
+        """Zero-I/O liveness probe for container orchestrators (Cloud Run / K8s / Docker)."""
+        return {"status": "alive"}
+
     @app.get("/health", tags=["System"])
     async def health_check() -> JSONResponse:
-        checks: dict[str, str] = {"postgres": "error", "redis": "error", "minio": "error"}
+        async def _check_postgres() -> str:
+            try:
+                async with AsyncSessionLocal() as session:
+                    await asyncio.wait_for(session.execute(text("SELECT 1")), timeout=3.0)
+                return "ok"
+            except Exception:
+                logger.exception("PostgreSQL health check failed.")
+                return "error"
 
-        try:
-            async with AsyncSessionLocal() as session:
-                await session.execute(text("SELECT 1"))
-            checks["postgres"] = "ok"
-        except Exception:
-            logger.exception("PostgreSQL health check failed.")
+        async def _check_redis() -> str:
+            try:
+                ok = await asyncio.wait_for(redis_manager.ping(), timeout=3.0)
+                return "ok" if ok else "error"
+            except Exception:
+                logger.exception("Redis health check failed.")
+                return "error"
 
-        try:
-            if await redis_manager.ping():
-                checks["redis"] = "ok"
-        except Exception:
-            logger.exception("Redis health check failed.")
+        async def _check_minio() -> str:
+            try:
+                ok = await asyncio.wait_for(minio_manager.aping(), timeout=3.0)
+                return "ok" if ok else "error"
+            except Exception:
+                logger.exception("MinIO health check failed.")
+                return "error"
 
-        try:
-            if await minio_manager.aping():
-                checks["minio"] = "ok"
-        except Exception:
-            logger.exception("MinIO health check failed.")
-
+        pg_status, redis_status, minio_status = await asyncio.gather(
+            _check_postgres(),
+            _check_redis(),
+            _check_minio(),
+        )
+        checks = {"postgres": pg_status, "redis": redis_status, "minio": minio_status}
         all_ok = all(value == "ok" for value in checks.values())
         return JSONResponse(
             status_code=status.HTTP_200_OK if all_ok else status.HTTP_503_SERVICE_UNAVAILABLE,

@@ -4,6 +4,7 @@ import json
 from datetime import timedelta
 from typing import Annotated
 
+import urllib3
 from fastapi import Depends
 from minio import Minio
 from minio.error import S3Error
@@ -36,20 +37,34 @@ class MinioManager:
         self.public_bucket = public_bucket
         self.private_bucket = private_bucket
         self.public_base_url = public_base_url.rstrip("/")
+        self._http_client: urllib3.PoolManager | None = None
         self._client: Minio | None = None
 
     def connect(self) -> None:
-        """Initialize the MinIO client and ensure public/private buckets exist."""
+        """Initialize the MinIO client with a sized connection pool and ensure buckets exist."""
         if self._client is None:
+            self._http_client = urllib3.PoolManager(
+                timeout=urllib3.Timeout(connect=3.0, read=10.0),
+                maxsize=50,
+                retries=urllib3.Retry(
+                    total=2,
+                    backoff_factor=0.2,
+                    status_forcelist=[500, 502, 503, 504],
+                ),
+            )
             self._client = Minio(
                 self._endpoint,
                 access_key=self._access_key,
                 secret_key=self._secret_key,
                 secure=self._secure,
+                http_client=self._http_client,
             )
             self._ensure_buckets()
 
     def disconnect(self) -> None:
+        if self._http_client is not None:
+            self._http_client.clear()
+            self._http_client = None
         self._client = None
 
     @property
