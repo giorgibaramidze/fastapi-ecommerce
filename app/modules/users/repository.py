@@ -4,8 +4,9 @@ from datetime import UTC, datetime
 from typing import Any
 
 import redis.asyncio as aioredis
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import ColumnElement, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.modules.users.models import (
     OAuthProvider,
@@ -93,6 +94,70 @@ class UserRepository:
         user.is_active = False
         user.avatar_key = None
         await self.db.flush()
+        return user
+
+    async def get_active_by_id_with_relations(self, user_id: uuid.UUID) -> User | None:
+        stmt = (
+            select(User)
+            .where(User.id == user_id, User.deleted_at.is_(None))
+            .options(
+                selectinload(User.addresses),
+                selectinload(User.oauth_accounts),
+            )
+        )
+        return await self.db.scalar(stmt)
+
+    async def list_paginated(
+        self,
+        *,
+        offset: int,
+        limit: int,
+        search: str | None = None,
+        role: UserRole | None = None,
+        is_active: bool | None = None,
+        is_verified: bool | None = None,
+    ) -> tuple[list[User], int]:
+        conditions: list[ColumnElement[bool]] = [User.deleted_at.is_(None)]
+
+        if search and search.strip():
+            cleaned = search.strip()
+            escaped = cleaned.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            pattern = f"%{escaped}%"
+            conditions.append(
+                or_(
+                    User.email.ilike(pattern, escape="\\"),
+                    User.first_name.ilike(pattern, escape="\\"),
+                    User.last_name.ilike(pattern, escape="\\"),
+                )
+            )
+
+        if role is not None:
+            conditions.append(User.role == role)
+        if is_active is not None:
+            conditions.append(User.is_active.is_(is_active))
+        if is_verified is not None:
+            conditions.append(User.is_verified.is_(is_verified))
+
+        total_stmt = select(func.count(User.id)).where(*conditions)
+        total = int(await self.db.scalar(total_stmt) or 0)
+        if total == 0:
+            return [], 0
+
+        items_stmt = (
+            select(User)
+            .where(*conditions)
+            .order_by(User.created_at.desc(), User.id.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+        result = await self.db.scalars(items_stmt)
+        return list(result.all()), total
+
+    async def admin_update(self, user: User, *, updates: dict[str, Any]) -> User:
+        for field, value in updates.items():
+            setattr(user, field, value)
+        await self.db.flush()
+        await self.db.refresh(user)
         return user
 
 

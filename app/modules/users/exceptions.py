@@ -27,3 +27,8 @@ class AvatarTooLarge(AppException):
     status_code = status.HTTP_413_CONTENT_TOO_LARGE
     error_code = "AVATAR_TOO_LARGE"
     detail = "Avatar file exceeds the maximum allowed size."
+
+
+class CannotModifySelf(BadRequestError):
+    error_code = "CANNOT_MODIFY_SELF"
+    detail = "Admins cannot ban or demote their own account."

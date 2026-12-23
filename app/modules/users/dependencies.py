@@ -12,7 +12,7 @@ from app.modules.users.repository import (
     UserOAuthRepository,
     UserRepository,
 )
-from app.modules.users.service import AddressService, UserService
+from app.modules.users.service import AddressService, AdminUserService, UserService
 
 
 def get_user_service(
@@ -38,6 +38,23 @@ def get_address_service(db: DBSessionDep) -> AddressService:
         address_repo=UserAddressRepository(db),
     )
 
+
+def get_admin_user_service(
+    db: DBSessionDep,
+    redis: RedisDep,
+    minio: MinioDep,
+) -> AdminUserService:
+    """Assemble AdminUserService with PostgreSQL, Redis, and MinIO dependencies."""
+    return AdminUserService(
+        db=db,
+        user_repo=UserRepository(db),
+        cache_repo=UserCacheRepository(redis),
+        auth_repo=AuthRedisRepository(redis),
+        minio=minio,
+    )
+
+
+AdminUserServiceDep = Annotated[AdminUserService, Depends(get_admin_user_service)]
 
 UserServiceDep = Annotated[UserService, Depends(get_user_service)]
 AddressServiceDep = Annotated[AddressService, Depends(get_address_service)]

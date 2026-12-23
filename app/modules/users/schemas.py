@@ -3,7 +3,7 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
-from app.modules.users.models import UserRole
+from app.modules.users.models import OAuthProvider, UserRole
 
 
 def _clean_required_str(value: str) -> str:
@@ -150,3 +150,41 @@ class AddressResponse(BaseModel):
     is_default: bool
     created_at: datetime
     updated_at: datetime
+
+
+# --- Admin User Management ---
+
+
+class AdminUserResponse(BaseModel):
+    id: uuid.UUID
+    email: EmailStr
+    first_name: str
+    last_name: str
+    phone: str | None
+    avatar_url: str | None
+    role: UserRole
+    is_active: bool
+    is_verified: bool
+    has_password: bool
+    last_login_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class AdminOAuthAccountItem(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    provider: OAuthProvider
+    provider_email: str | None
+    created_at: datetime
+
+
+class AdminUserDetailResponse(AdminUserResponse):
+    addresses: list[AddressResponse]
+    oauth_accounts: list[AdminOAuthAccountItem]
+
+
+class AdminUserUpdateRequest(BaseModel):
+    role: UserRole | None = None
+    is_active: bool | None = None
+    is_verified: bool | None = None

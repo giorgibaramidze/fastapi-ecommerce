@@ -1,5 +1,6 @@
 import asyncio
 import io
+import logging
 import uuid
 from typing import Any
 
@@ -8,6 +9,7 @@ from PIL import Image, UnidentifiedImageError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.schemas import PaginatedResponse, PaginationParams
 from app.core.security import get_token_remaining_ttl
 from app.managers.minio import MinioManager
 from app.modules.auth.repository import AuthRedisRepository
@@ -15,9 +17,11 @@ from app.modules.users.exceptions import (
     AddressLimitExceeded,
     AddressNotFound,
     AvatarTooLarge,
+    CannotModifySelf,
     InvalidAvatarFile,
+    UserNotFound,
 )
-from app.modules.users.models import User
+from app.modules.users.models import User, UserRole
 from app.modules.users.repository import (
     UserAddressRepository,
     UserCacheRepository,
@@ -28,11 +32,17 @@ from app.modules.users.schemas import (
     AddressCreateRequest,
     AddressResponse,
     AddressUpdateRequest,
+    AdminOAuthAccountItem,
+    AdminUserDetailResponse,
+    AdminUserResponse,
+    AdminUserUpdateRequest,
     AvatarUploadResponse,
     UpdateProfileRequest,
     UserProfileResponse,
 )
 from app.modules.users.tasks import MAX_AVATAR_PIXELS, process_user_avatar_webp
+
+logger = logging.getLogger(__name__)
 
 AVATAR_MAX_BYTES = min(5 * 1024 * 1024, settings.MAX_UPLOAD_SIZE_BYTES)
 MAX_ADDRESSES_PER_USER = 20
@@ -316,3 +326,121 @@ class AddressService:
                 await self.address_repo.update(replacement, updates={"is_default": True})
 
         await self.db.commit()
+
+
+
+class AdminUserService:
+    """Admin-only user directory, inspection, role management, and banning."""
+
+    def __init__(
+        self,
+        *,
+        db: AsyncSession,
+        user_repo: UserRepository,
+        cache_repo: UserCacheRepository,
+        auth_repo: AuthRedisRepository,
+        minio: MinioManager,
+    ) -> None:
+        self.db = db
+        self.user_repo = user_repo
+        self.cache_repo = cache_repo
+        self.auth_repo = auth_repo
+        self.minio = minio
+
+    def _to_admin_response(self, user: User) -> AdminUserResponse:
+        return AdminUserResponse(
+            id=user.id,
+            email=user.email,
+            first_name=user.first_name,
+            last_name=user.last_name,
+            phone=user.phone,
+            avatar_url=self.minio.build_public_url(user.avatar_key),
+            role=user.role,
+            is_active=user.is_active,
+            is_verified=user.is_verified,
+            has_password=user.password_hash is not None,
+            last_login_at=user.last_login_at,
+            created_at=user.created_at,
+            updated_at=user.updated_at,
+        )
+
+    async def list_users(
+        self,
+        *,
+        pagination: PaginationParams,
+        search: str | None = None,
+        role: UserRole | None = None,
+        is_active: bool | None = None,
+        is_verified: bool | None = None,
+    ) -> PaginatedResponse[AdminUserResponse]:
+        users, total = await self.user_repo.list_paginated(
+            offset=pagination.offset,
+            limit=pagination.limit,
+            search=search,
+            role=role,
+            is_active=is_active,
+            is_verified=is_verified,
+        )
+        return PaginatedResponse.create(
+            items=[self._to_admin_response(u) for u in users],
+            total=total,
+            page=pagination.page,
+            page_size=pagination.page_size,
+        )
+
+    async def get_user_detail(self, *, user_id: uuid.UUID) -> AdminUserDetailResponse:
+        user = await self.user_repo.get_active_by_id_with_relations(user_id)
+        if user is None:
+            raise UserNotFound()
+
+        sorted_addresses = sorted(
+            user.addresses,
+            key=lambda a: (a.is_default, a.created_at),
+            reverse=True,
+        )
+        base = self._to_admin_response(user)
+        return AdminUserDetailResponse(
+            **base.model_dump(),
+            addresses=[AddressResponse.model_validate(a) for a in sorted_addresses],
+            oauth_accounts=[
+                AdminOAuthAccountItem.model_validate(acc) for acc in user.oauth_accounts
+            ],
+        )
+
+    async def update_user(
+        self,
+        *,
+        admin: User,
+        user_id: uuid.UUID,
+        data: AdminUserUpdateRequest,
+    ) -> AdminUserResponse:
+        user = await self.user_repo.get_active_by_id(user_id)
+        if user is None:
+            raise UserNotFound()
+
+        # Self-Lockout Guard: an admin cannot ban or demote their own account
+        if user.id == admin.id and (
+            data.is_active is False
+            or (data.role is not None and data.role != UserRole.ADMIN)
+        ):
+            raise CannotModifySelf()
+
+        updates = {
+            field: value
+            for field, value in data.model_dump(exclude_unset=True).items()
+            if value is not None
+        }
+        if updates:
+            await self.user_repo.admin_update(user, updates=updates)
+            await self.db.commit()
+            await self.cache_repo.invalidate_profile(user.id)
+
+            if updates.get("is_active") is False:
+                await self.auth_repo.revoke_all_sessions(str(user.id))
+                logger.info(
+                    "Admin %s banned user %s — all Redis sessions revoked.",
+                    admin.id,
+                    user.id,
+                )
+
+        return self._to_admin_response(user)

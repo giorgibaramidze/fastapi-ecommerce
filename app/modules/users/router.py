@@ -1,17 +1,29 @@
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Query, Response, UploadFile, status
 
 from app.core.rate_limit import rate_limit
-from app.core.schemas import MessageResponse
+from app.core.schemas import MessageResponse, PaginatedResponse, PaginationDep
 from app.core.security import clear_refresh_cookie
-from app.modules.auth.dependencies import AccessTokenPayloadDep, CurrentUserDep
-from app.modules.users.dependencies import AddressServiceDep, UserServiceDep
+from app.modules.auth.dependencies import (
+    AccessTokenPayloadDep,
+    AdminUserDep,
+    CurrentUserDep,
+)
+from app.modules.users.dependencies import (
+    AddressServiceDep,
+    AdminUserServiceDep,
+    UserServiceDep,
+)
+from app.modules.users.models import UserRole
 from app.modules.users.schemas import (
     AddressCreateRequest,
     AddressResponse,
     AddressUpdateRequest,
+    AdminUserDetailResponse,
+    AdminUserResponse,
+    AdminUserUpdateRequest,
     AvatarUploadResponse,
     UpdateProfileRequest,
     UserProfileResponse,
@@ -140,3 +152,50 @@ async def delete_my_address(
 ) -> MessageResponse:
     await service.delete_address(user_id=current_user.id, address_id=address_id)
     return MessageResponse(message="Shipping address deleted successfully.")
+
+
+# --- Admin User Management ---
+
+admin_router = APIRouter(prefix="/admin/users", tags=["Admin - Users"])
+
+
+@admin_router.get("", response_model=PaginatedResponse[AdminUserResponse])
+async def admin_list_users(
+    _admin: AdminUserDep,
+    pagination: PaginationDep,
+    service: AdminUserServiceDep,
+    q: Annotated[str | None, Query(max_length=100, description="Search email or name")] = None,
+    role: Annotated[UserRole | None, Query()] = None,
+    is_active: Annotated[bool | None, Query()] = None,
+    is_verified: Annotated[bool | None, Query()] = None,
+) -> PaginatedResponse[AdminUserResponse]:
+    return await service.list_users(
+        pagination=pagination,
+        search=q,
+        role=role,
+        is_active=is_active,
+        is_verified=is_verified,
+    )
+
+
+@admin_router.get("/{user_id}", response_model=AdminUserDetailResponse)
+async def admin_get_user(
+    user_id: uuid.UUID,
+    _admin: AdminUserDep,
+    service: AdminUserServiceDep,
+) -> AdminUserDetailResponse:
+    return await service.get_user_detail(user_id=user_id)
+
+
+@admin_router.patch("/{user_id}", response_model=AdminUserResponse)
+async def admin_update_user(
+    user_id: uuid.UUID,
+    payload: AdminUserUpdateRequest,
+    admin: AdminUserDep,
+    service: AdminUserServiceDep,
+) -> AdminUserResponse:
+    return await service.update_user(
+        admin=admin,
+        user_id=user_id,
+        data=payload,
+    )
